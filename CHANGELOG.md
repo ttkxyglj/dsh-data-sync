@@ -1,5 +1,141 @@
 # Changelog
 
+## 0.6.0 — 2026-11-04
+
+Two independent audits — one against the **real DSH host** (extracted `app.asar`, a real cordis
+context, the real tool runtime and gateway) and one against **this machine's real snapshot and real
+Git for Windows defaults** — found two ways the headline promise ("restore this installation on a
+new machine") could silently fail, plus a retention setting no Save could keep. Everything below
+was reproduced first and now has a regression test; the suite grew from 29 to 111 tests
+(`core` 19, `host` 22, `git` 18, `snapshot` 18, `client` 30, `install` 4).
+
+### Fixed — a fresh clone restored nothing on a new machine (P0)
+
+Git for Windows defaults to `core.autocrlf=true`. A clone then checks every text payload out as
+CRLF while the manifest records the LF bytes that were pushed: `plan` skipped every file as
+"payload unreadable", `pull` wrote 0 files and `verify` reported a healthy snapshot as corrupt.
+Reproduced against a local mirror of the real snapshot (0 of 7 files restored, before) and fixed
+(7 of 7 restored, `verify` clean).
+
+- `ensureRepo` clones with `-c core.autocrlf=false -c core.eol=lf`, and repairs an existing clone
+  whose working tree was already smudged (`pinLineEndings`: local config plus
+  `git checkout-index -a -f`) — rewriting the bytes is the only way back without changing checksums.
+- snapshots now carry a repository-root `.gitattributes` (`files/** -text`, `bootstrap/** -text`),
+  so a clone made even by another tool cannot rewrite the payload.
+  *(`G-01 a fresh clone stores payload bytes unchanged even when autocrlf=true`,
+  `G-01 an existing clone that was checked out with CRLF is repaired, not re-pushed`)*
+
+### Fixed — the pushed manifest could describe bytes the repository did not contain (P0)
+
+The collector hashed one read while the writer re-read the file. A live host rewriting
+`memories.json` in between produced a commit whose manifest checksum matched the old bytes; the
+next machine then skipped that payload and lost the memory file behind a generic warning.
+
+- each payload is read exactly once and those bytes are hashed and written; `manifest.files`,
+  `digest` and `stats` are rebuilt from what was written, and a file that changed in between is
+  named in `warnings` instead of corrupting the snapshot.
+  *(`SNAP-02`)*
+
+### Fixed — `install.ps1` wrote a UTF-8 BOM and the profile would not start (P0)
+
+`Set-Content -Encoding utf8` on Windows PowerShell 5.1 emits a BOM; the profile's `package.json`
+then failed to parse (`SyntaxError` at `readProfileManifest`) while the script still printed
+"Registered…". The script now writes BOM-free UTF-8 (`.NET UTF8Encoding($false)` + LF), reads the
+existing manifest as UTF-8 (a BOM-free file is ANSI to PS 5.1), and repairs a BOM left by an older
+run. `install.sh` gets the same treatment and is invoked as `bash install.sh <profile>` so it no
+longer depends on the executable bit; a push also records `bootstrap/dsh-data-sync/install.sh` as
+`100755` with `git update-index --chmod=+x`.
+*(`install.ps1 writes a BOM-free, parseable profile manifest (PowerShell 5.1)`,
+`the install scripts themselves are plain UTF-8 without BOM`)*
+
+### Fixed — `remoteRetention.keepLast` could not be saved (P1)
+
+The Settings page dropped `keepLast` when loading the form and the Host rebuilt
+`remoteRetention` without it, so every Save reset "newest N versions are never pruned" to 3 and
+the next push pruned more remote history than configured (the tool schema and docs advertised the
+setting). Both halves now carry it through (`clampInt(…, 1, 50)`), and an empty field keeps the
+stored value.
+*(`H06 a saved keepLast survives a reload and a plain save`)*
+
+### Fixed — `pull` installed nothing (or refused valid pieces) for the wrong reasons
+
+- `pull`/`plan` now run the collector's deny-list in reverse: a manifest entry naming
+  `.credentials.yaml`, a private key or a log is skipped, never written.
+- Windows-unrepresentable paths (an alternate data stream `name:stream`, a segment ending in a dot
+  or a space, a reserved device name, an absolute or drive path) are refused instead of writing
+  somewhere other than the path the plan showed.
+- `rollback` checks each backup payload against its recorded sha256 before overwriting a live file,
+  and `willCreate` cleanup no longer deletes files the rollback just restored.
+- a snapshot over the 96 MiB ceiling now fails the push instead of silently truncating the skill
+  tree, and a file too large to back up is reported in the backup's `warnings`.
+*(`SNAP-04`, `SNAP-05`, `SNAP-06`, `SNAP-07`, `SNAP-08`)*
+
+### Fixed — `verify` returned `ok` for snapshots it had not checked (P1)
+
+`verify` trusted the manifest. It now rejects an empty/absent file list, a missing payload digest,
+an entry without a valid sha256 or size, a payload the manifest does not list, a missing bootstrap
+copy and a bootstrap copy whose fingerprint differs from `bootstrapDigest`.
+*(`SNAP-03`)*
+
+### Fixed — git transport (P1)
+
+- the token is passed through `GIT_CONFIG_COUNT/KEY_n/VALUE_n` instead of `-c` on the command
+  line, so it is no longer readable from the process list.
+- `ensureRepo` keeps a local commit the remote does not have (recovery of a failed push now
+  actually happens) and only resets when the local branch has diverged; a `.git` skeleton that is
+  not a repository is quarantined and re-cloned instead of poisoning every later operation.
+- `gitLog`/`history` list `origin/<branch>` (what a pull would apply), not local commits that
+  would not survive it; a failed fetch is reported in `history.error` instead of claiming an empty
+  history.
+- retention refuses to rewrite history over unpushed commits, reports a failed post-prune re-sync
+  as `syncWarning` instead of "nothing was deleted", and records the post-prune head.
+- branch names are validated with `git check-ref-format` rules; `ssh://git@…` remotes are accepted
+  while embedded credentials are refused; push failures are classified (auth / rejected / network)
+  instead of always blaming the remote history; a GitHub `internal` repository is no longer treated
+  as public.
+*(git.test.mjs: 18 cases)*
+
+### Fixed — Host state and scheduling (P1/P2)
+
+- `memoryDir` detection follows the memory plugin's own precedence (patch `storageDir` beats
+  `DSH_MEMORY_DIR`) and names multiple candidates in `status.warnings`.
+- an ambiguous profile is surfaced (`profileConfirmed: false`) instead of silently persisting the
+  `web` fallback.
+- an automatic backup that fails is retried after 15 minutes instead of waiting a full interval;
+  a `lastRunAt` from the future no longer parks the scheduler; a run's warnings reach the log.
+- a corrupted `config.json` is kept as `config.json.corrupt-<ts>` and surfaced; `commit` must be a
+  string (`INVALID_ARGUMENT` instead of silently applying the newest snapshot); `history` joins the
+  exclusive queue; disposal stops in-flight writes.
+- tool handlers validate their own arguments (booleans, strings, clamped numbers) because the host
+  does not enforce `parameters` for raw tool registrations.
+*(host.test.mjs: 22 cases)*
+
+### Fixed — Client (P1/P2)
+
+- the plan's per-file action list is rendered (badge + path + size) inside a collapsible block, so
+  "Apply pull" confirms a list the user can actually see; truncated previews say `N of M`.
+- the remote namespace is read through the flat `remote.dataSync` service key (the nested
+  `ready.remote[NS]` form is always `undefined`), the `$mount` disposer is called on unmount (HMR no
+  longer hits "already mounted"), and a mount failure is shown instead of swallowed.
+- one Connect writes the configuration once (token first, URL via `init`), the refresh button asks
+  for a remote refresh (`refreshRemote: true`) while the 60-second poll stays cached, Save keeps the
+  `Status.warnings`, a successful reload clears the error banner, background refresh no longer
+  disables the form, numbers can be cleared while typing, `formatBytes` handles GiB, and a
+  credential-bearing repository URL is refused before any RPC.
+*(client.test.mjs: 30 cases, static contract tests)*
+
+### Changed — restore documentation generated into the snapshot
+
+`BOOTSTRAP.md` now has an explicit **path rewrites** step (with the recorded mappings, or a warning
+when there are none — a profile patch with `failOnStartupError: true` that still points at the old
+machine will not start), a step to repair `link:D:/…` dependencies in the restored profile
+`package.json` before `pnpm install`, and `bash install.sh` as the invocation. A push whose payload
+contains absolute paths outside `$DSH_HOME`/the memory directory and that has no path mappings now
+warns about it. `docs/remote-api.md` was rewritten to the real wire contract (`{ok, value}` /
+`{ok, false, error}`, the browser sees `gateway`/`internal` codes), and documents the three known
+limitations: no cross-process lock, the plugin spawns git and writes `$DSH_HOME/dsh-data-sync`
+outside the host sandbox, and tool `parameters` are not enforced by the host.
+
 ## 0.5.0 — 2026-10-28
 
 Inspired by what mature dotfiles/config-sync tools do (chezmoi `verify`/`diff`, borg/style

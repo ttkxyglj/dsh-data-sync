@@ -14,7 +14,7 @@ import { promises as fsp } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 
-import { apply, inject, name, remoteContribution } from '../index.js'
+import { apply, inject, name, remoteContribution, autoBackupDecision, retentionRecord, AUTO_BACKUP_RETRY_MS } from '../index.js'
 import { ensureDir } from '../lib/util.js'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
@@ -42,12 +42,15 @@ function fakeContext() {
   const provided = new Map()
   const tools = []
   const sections = []
+  const cleanups = []
   const ctx = {
     effect(fn) {
       const cleanup = fn()
-      return () => {
+      const run = () => {
         if (typeof cleanup === 'function') cleanup()
       }
+      cleanups.push(run)
+      return run
     },
     provide(namespace, service) {
       provided.set(namespace, service)
@@ -63,7 +66,28 @@ function fakeContext() {
     systemPrompt: { section(section) { sections.push(section); return () => {} } },
     tools: { register(definition) { tools.push(definition); return () => {} } },
   }
-  return { ctx, provided, tools, sections }
+  return { ctx, provided, tools, sections, cleanups }
+}
+
+/** Poll until `predicate` returns a truthy value (async work from the plugin). */
+async function waitFor(predicate, timeoutMs = 120000, intervalMs = 200) {
+  const started = Date.now()
+  for (;;) {
+    const value = await predicate()
+    if (value) return value
+    if (Date.now() - started > timeoutMs) throw new Error('timed out waiting for the plugin to finish its background work')
+    await new Promise((resolve) => setTimeout(resolve, intervalMs))
+  }
+}
+
+/** A mounted service over a temp DSH home, with the fake context kept for cleanup. */
+async function mountService(label, rawConfig) {
+  const root = await makeTemp(label)
+  const home = path.join(root, 'home')
+  await ensureDir(home)
+  const { ctx, provided, tools, cleanups } = fakeContext()
+  apply(ctx, { dshHome: home, profile: 'desktop', dataDir: path.join(root, 'data'), ...rawConfig })
+  return { root, home, dataDir: path.join(root, 'data'), service: provided.get('dataSync'), tools, cleanups, ctx }
 }
 
 test('the plugin exposes its declared surface', () => {
@@ -389,4 +413,353 @@ test('the memory directory is detected from an installed bundle patch', async ()
   const pushed = await service.push({})
   assert.equal(pushed.pushed, true)
   assert.ok(!pushed.warnings.some((row) => row.includes('no memory file was found')), 'no false empty-memory warning')
+})
+
+/* ---------------------------------------------------------------------------
+ * Regression tests for the audit findings (H02/H03/H04/H05/H06/H08/H09/H10/
+ * H11/H13/A3/A4/A6/B3/B4). They are intentionally cheap: everything that does
+ * not need a clone asserts on config/state files and the pure decision helpers,
+ * so the suite stays usable on a slow machine.
+ * ------------------------------------------------------------------------ */
+
+function gitEnv(cwd, args, env) {
+  const result = spawnSync('git', ['-c', 'user.name=seed', '-c', 'user.email=seed@localhost', ...args], {
+    cwd,
+    encoding: 'utf8',
+    windowsHide: true,
+    env: { ...process.env, ...env },
+  })
+  if (result.status !== 0) throw new Error(`git ${args.join(' ')} failed: ${result.stderr}`)
+  return result.stdout.trim()
+}
+
+/** Plant a snapshot commit dated 2020 so the retention window can prune it. */
+async function seedOldSnapshot(seed, n, env) {
+  const manifest = { schema: 'dsh-data-sync/1', snapshotId: `20200101-00000${n}-old000${n}`, digest: `old${n}`, files: [], stats: { count: 0, bytes: 0 } }
+  await write(path.join(seed, 'manifest.json'), JSON.stringify(manifest))
+  gitEnv(seed, ['add', '-A'], env)
+  gitEnv(seed, ['commit', '-q', '-m', `snapshot: 20200101-00000${n}-old000${n} — planted`], env)
+}
+
+test('H06: remoteRetention.keepLast is saved, survives reload, and is never reset by a bare save', async () => {
+  const { root, home, dataDir, service } = await mountService('keeplast', {})
+  const saved = await service.saveConfig({ remoteRetention: { enabled: true, days: 3, keepLast: 20 } })
+  assert.equal(saved.remoteRetention.keepLast, 20)
+  const onDisk = JSON.parse(await fsp.readFile(path.join(dataDir, 'config.json'), 'utf8'))
+  assert.equal(onDisk.remoteRetention.keepLast, 20, 'keepLast is written, not dropped from config.json')
+
+  // A Save that does not mention retention must not revert it.
+  const bare = await service.saveConfig({})
+  assert.equal(bare.remoteRetention.keepLast, 20)
+
+  // A relaunch re-reads the same config.json: the value survives.
+  const again = fakeContext()
+  apply(again.ctx, { dshHome: home, profile: 'desktop', dataDir: path.join(root, 'data') })
+  const status = await again.provided.get('dataSync').status({})
+  assert.equal(status.remoteRetention.keepLast, 20)
+})
+
+test('H02: a patch storageDir wins over DSH_MEMORY_DIR, and the env var is only the fallback', async () => {
+  const previous = process.env.DSH_MEMORY_DIR
+  try {
+    const root = await makeTemp('memory-priority')
+    const home = path.join(root, 'home')
+    const fromPatch = path.join(root, 'store-patch')
+    const fromEnv = path.join(root, 'store-env')
+    await write(path.join(home, 'cordis.patch.yml'), `- id: memory\n  config:\n    storageDir: '${fromPatch.replace(/\\/g, '/')}'\n`)
+    await write(path.join(fromPatch, 'memories.json'), '{"store":"patch"}')
+    await write(path.join(fromEnv, 'memories.json'), '{"store":"env"}')
+    process.env.DSH_MEMORY_DIR = fromEnv
+
+    const patchCase = fakeContext()
+    apply(patchCase.ctx, { dshHome: home, profile: 'desktop', dataDir: path.join(root, 'dataA') })
+    const withPatch = await patchCase.provided.get('dataSync').status({})
+    assert.equal(withPatch.memoryDir, fromPatch, 'the memory plugin itself lets storageDir beat the env var')
+
+    const bareHome = path.join(root, 'home2')
+    await ensureDir(bareHome)
+    const envCase = fakeContext()
+    apply(envCase.ctx, { dshHome: bareHome, profile: 'desktop', dataDir: path.join(root, 'dataB') })
+    const withEnv = await envCase.provided.get('dataSync').status({})
+    assert.equal(withEnv.memoryDir, path.resolve(fromEnv), 'without any patch the env var is the fallback')
+  } finally {
+    if (previous === undefined) delete process.env.DSH_MEMORY_DIR
+    else process.env.DSH_MEMORY_DIR = previous
+  }
+})
+
+test('H02: several existing memory candidates are reported instead of silently picked', async () => {
+  const root = await makeTemp('memory-ambiguous')
+  const home = path.join(root, 'home')
+  const homePatchStore = path.join(root, 'store-home-patch')
+  const bundleStore = path.join(root, 'store-bundle')
+  await write(path.join(home, 'cordis.patch.yml'), `- id: memory\n  config:\n    storageDir: '${homePatchStore.replace(/\\/g, '/')}'\n`)
+  await write(
+    path.join(home, 'profiles', 'desktop', 'node_modules', '@local', 'dsh-memory', 'cordis.patch.yml'),
+    `- id: memory\n  config:\n    storageDir: '${bundleStore.replace(/\\/g, '/')}'\n`,
+  )
+  await write(path.join(homePatchStore, 'memories.json'), '{"store":"home"}')
+  await write(path.join(bundleStore, 'memories.json'), '{"store":"bundle"}')
+
+  const { ctx, provided } = fakeContext()
+  apply(ctx, { dshHome: home, profile: 'desktop', dataDir: path.join(root, 'data') })
+  const status = await provided.get('dataSync').status({})
+  assert.equal(status.memoryDir, homePatchStore, 'the documented precedence decides')
+  const warning = status.warnings.find((row) => row.includes('several memory directories'))
+  assert.ok(warning, 'the ambiguity is a warning, not a silent choice')
+  assert.ok(warning.includes(bundleStore), 'the ignored candidate is named')
+})
+
+test('H03: an ambiguous profile is surfaced and never persisted as a fact', async () => {
+  const previous = process.env.DSH_PROFILE
+  try {
+    delete process.env.DSH_PROFILE
+    const root = await makeTemp('profile-ambiguous')
+    const home = path.join(root, 'home')
+    const dataDir = path.join(root, 'data')
+    const dep = JSON.stringify({ dependencies: { '@local/dsh-data-sync': 'link:x' } })
+    await write(path.join(home, 'profiles', 'alpha', 'package.json'), dep)
+    await write(path.join(home, 'profiles', 'beta', 'package.json'), dep)
+    const { ctx, provided } = fakeContext()
+    apply(ctx, { dshHome: home, dataDir })
+    const service = provided.get('dataSync')
+    const status = await service.status({})
+    assert.equal(status.profileConfirmed, false, 'a fallback profile is not a confirmed profile')
+    assert.ok(status.warnings.some((row) => row.includes('cannot tell which profile')), 'the ambiguity is visible in status.warnings')
+
+    await service.saveConfig({})
+    const config = JSON.parse(await fsp.readFile(path.join(dataDir, 'config.json'), 'utf8'))
+    assert.ok(!('profile' in config), 'the guessed profile is not silently persisted by a Save')
+  } finally {
+    if (previous !== undefined) process.env.DSH_PROFILE = previous
+  }
+})
+
+test('H09: a corrupt config.json is kept aside, reported, and replaced only by an explicit save', async () => {
+  const root = await makeTemp('config-corrupt')
+  const home = path.join(root, 'home')
+  const dataDir = path.join(root, 'data')
+  await write(path.join(home, 'settings.yaml'), 'theme: light\n')
+  await write(path.join(dataDir, 'config.json'), '{"repoUrl": "https://example.com/x.git", oops')
+  const { ctx, provided } = fakeContext()
+  apply(ctx, { dshHome: home, profile: 'desktop', dataDir })
+  const service = provided.get('dataSync')
+
+  const status = await service.status({})
+  assert.ok(status.warnings.some((row) => row.includes('not valid JSON')), 'the corruption is reported')
+  const files = await fsp.readdir(dataDir)
+  assert.ok(files.some((name) => name.startsWith('config.json.corrupt-')), 'the damaged file is preserved for inspection')
+
+  await service.saveConfig({})
+  const config = JSON.parse(await fsp.readFile(path.join(dataDir, 'config.json'), 'utf8'))
+  assert.equal(typeof config, 'object')
+  assert.ok('sources' in config, 'a fresh configuration file was written')
+})
+
+test('H04/H05/B4: the scheduler and retention decisions are explicit and testable', () => {
+  const cfg = {
+    repoUrl: 'https://example.com/x.git',
+    autoBackup: { enabled: true, intervalHours: 24 },
+    remoteRetention: { enabled: true, days: 3, keepLast: 10 },
+  }
+  const t0 = 1_700_000_000_000
+  assert.equal(autoBackupDecision({}, { ...cfg, autoBackup: { enabled: false } }, t0).run, false)
+  assert.equal(autoBackupDecision({}, cfg, t0).run, true, 'first run happens immediately')
+  assert.equal(autoBackupDecision({ autoBackup: { lastRunAt: t0 } }, cfg, t0 + 24 * 3600 * 1000 - 1).run, false)
+  assert.equal(autoBackupDecision({ autoBackup: { lastRunAt: t0 } }, cfg, t0 + 24 * 3600 * 1000).run, true)
+
+  // H04: a failed run retries after the short backoff, not after a whole interval.
+  const failed = { autoBackup: { lastRunAt: t0, lastError: 'boom', lastErrorAt: t0 } }
+  assert.equal(autoBackupDecision(failed, cfg, t0 + 60 * 1000).run, false)
+  assert.equal(autoBackupDecision(failed, cfg, t0 + AUTO_BACKUP_RETRY_MS).run, true)
+
+  // H05: a future lastRunAt is a broken clock, not a permanent pause.
+  const future = { autoBackup: { lastRunAt: t0 + 7 * 24 * 3600 * 1000 } }
+  const clock = autoBackupDecision(future, cfg, t0)
+  assert.equal(clock.run, true)
+  assert.equal(clock.reason, 'clock')
+  assert.ok(clock.nextAt <= t0, 'nextAt is not a date in the far future')
+  assert.equal(autoBackupDecision({ autoBackup: { lastRunAt: t0 + 30 * 1000 } }, cfg, t0).run, false, 'small skew is tolerated')
+
+  // B4: a failed prune must not create the ten-minute debounce record.
+  assert.equal(retentionRecord({ pruned: 0, kept: 3, error: 'boom' }, cfg, t0), null)
+  assert.deepEqual(
+    retentionRecord({ pruned: 2, kept: 3, head: 'abc', error: '' }, cfg, t0),
+    { at: t0, pruned: 2, kept: 3, days: 3, keepLast: 10, head: 'abc' },
+  )
+})
+
+test('H11: a non-string commit is refused by pullPlan, pull and verify before any repository work', async () => {
+  const { service } = await mountService('commit-type', {})
+  for (const method of ['pullPlan', 'pull', 'verify']) {
+    await assert.rejects(() => service[method]({ commit: 42 }), (error) => error.code === 'INVALID_ARGUMENT')
+    await assert.rejects(() => service[method]({ commit: '   ' }), (error) => error.code === 'INVALID_ARGUMENT')
+  }
+  // An empty string keeps meaning "the branch head": it gets past the argument
+  // check and fails on the missing repository instead.
+  await assert.rejects(() => service.pull({ commit: '' }), (error) => error.code === 'NO_REPO')
+})
+
+test('A4: the tool handlers whitelist and clamp their arguments', async () => {
+  const { dataDir, service, tools } = await mountService('tool-args', {})
+  const byName = new Map(tools.map((row) => [row.name, row]))
+
+  const status = await byName.get('data_sync_status').execute({ bogus: 1, refreshRemote: false })
+  assert.equal(status.configured, false, 'unknown keys are dropped and the call still runs')
+
+  await assert.rejects(() => byName.get('data_sync_pull').execute({ apply: 'yes' }), (error) => error.code === 'INVALID_ARGUMENT')
+  await assert.rejects(() => byName.get('data_sync_verify').execute({ commit: 42 }), (error) => error.code === 'INVALID_ARGUMENT')
+  await assert.rejects(() => byName.get('data_sync_rollback').execute({ id: 42 }), (error) => error.code === 'INVALID_ARGUMENT')
+
+  await byName.get('data_sync_configure').execute({
+    bogus: 1,
+    sources: { config: 'yes', skills: false },
+    pathMappings: [{ from: '', to: 'X' }, { from: 'A', to: 'B' }],
+    keepSnapshots: 9999,
+    remoteRetention: { keepLast: 20 },
+  })
+  const config = JSON.parse(await fsp.readFile(path.join(dataDir, 'config.json'), 'utf8'))
+  assert.ok(!('bogus' in config), 'unknown keys never reach config.json')
+  assert.equal(config.sources.config, true, 'a wrong-typed source switch is dropped, not coerced')
+  assert.equal(config.sources.skills, false)
+  assert.deepEqual(config.pathMappings, [{ from: 'A', to: 'B' }], 'a from-less mapping row is ignored')
+  assert.equal(config.keepSnapshots, 99, 'keepSnapshots is clamped to the schema range')
+  assert.equal(config.remoteRetention.keepLast, 20)
+  assert.ok(service)
+})
+
+test('A3/H01/H10/H13: one connect saves once, history reports a failed fetch, a pruned commit says so', async () => {
+  const { root, home, dataDir, service } = await mountService('history-errors', {})
+  const bare = path.join(root, 'remote.git')
+  await ensureDir(bare)
+  git(bare, ['init', '--bare', '-q'])
+  await write(path.join(home, 'settings.yaml'), 'theme: light\n')
+
+  await service.saveConfig({ repoUrl: bare, branch: 'main' })
+  await service.init({ repoUrl: bare, branch: 'main' })
+  const logText = await fsp.readFile(path.join(dataDir, 'sync.log'), 'utf8')
+  assert.equal((logText.match(/config saved/g) || []).length, 1, 'init does not repeat the save the client just made')
+
+  const pushed = await service.push({})
+  const fresh = await service.history({})
+  assert.equal(fresh.error, '')
+  assert.equal(fresh.stale, false)
+  assert.ok(fresh.commits.some((row) => row.snapshotId === pushed.snapshotId))
+
+  // The remote disappears: the local history is still returned, but it no longer
+  // pretends to be the remote history (H01).
+  const parked = `${bare}.off`
+  await fsp.rename(bare, parked)
+  const stale = await service.history({})
+  assert.notEqual(stale.error, '')
+  assert.equal(stale.stale, true)
+  assert.ok(Array.isArray(stale.commits) && stale.commits.length >= 1, 'readable local commits are still listed')
+  await fsp.rename(parked, bare)
+
+  // H10: a commit the branch no longer has names the retention policy.
+  await assert.rejects(
+    () => service.pull({ apply: false, commit: 'deadbeefdeadbeefdeadbeefdeadbeefdeadbeef' }),
+    (error) => error.code === 'COMMIT_NOT_FOUND' && /data_sync_history/.test(error.message),
+  )
+})
+
+test('A6: an unloaded plugin does not write from a late automatic backup', async () => {
+  const root = await makeTemp('disposed')
+  const home = path.join(root, 'home')
+  const dataDir = path.join(root, 'data')
+  await write(path.join(home, 'settings.yaml'), 'theme: light\n')
+  const { ctx, cleanups } = fakeContext()
+  apply(ctx, {
+    dshHome: home,
+    profile: 'desktop',
+    dataDir,
+    repoUrl: path.join(root, 'missing-remote.git'),
+    autoBackup: { enabled: true, intervalHours: 24 },
+  })
+  for (const cleanup of cleanups.reverse()) cleanup()
+  await new Promise((resolve) => setTimeout(resolve, 800))
+  assert.equal(await fsp.stat(path.join(dataDir, 'state.json')).catch(() => null), null, 'no state is written after dispose')
+  assert.equal(await fsp.stat(path.join(dataDir, 'sync.log')).catch(() => null), null, 'no log line is written after dispose')
+})
+
+test('H08: an automatic backup logs the push warnings and records only a successful run', async () => {
+  const root = await makeTemp('auto-warnings')
+  const home = path.join(root, 'home')
+  const dataDir = path.join(root, 'data')
+  const bare = path.join(root, 'remote.git')
+  await ensureDir(bare)
+  git(bare, ['init', '--bare', '-q'])
+  await write(path.join(home, 'settings.yaml'), 'theme: light\n')
+  const { ctx } = fakeContext()
+  apply(ctx, {
+    dshHome: home,
+    profile: 'desktop',
+    dataDir,
+    memoryDir: path.join(root, 'memory-never-created'),
+    repoUrl: bare,
+    autoBackup: { enabled: true, intervalHours: 24 },
+    remoteRetention: { enabled: false },
+  })
+
+  const logFile = path.join(dataDir, 'sync.log')
+  const stateFile = path.join(dataDir, 'state.json')
+  // The log line is written before the state patch, so wait for the state too:
+  // reading it as soon as the log appears raced the scheduler (test bug, not a
+  // plugin bug).
+  const text = await waitFor(async () => {
+    const current = await fsp.readFile(logFile, 'utf8').catch(() => '')
+    if (current.includes('automatic backup failed')) return current
+    const state = await fsp.readFile(stateFile, 'utf8').then((raw) => JSON.parse(raw)).catch(() => null)
+    if (!state || !(state.autoBackup && state.autoBackup.lastRunAt > 0)) return ''
+    return current.includes('automatic backup:') ? current : ''
+  })
+  assert.doesNotMatch(text, /automatic backup failed/, 'the automatic backup should have succeeded')
+  assert.match(text, /automatic backup: .*memory/i, 'the missing memory store is logged, not swallowed')
+  const state = JSON.parse(await fsp.readFile(stateFile, 'utf8'))
+  assert.ok(state.autoBackup.lastRunAt > 0, 'a successful run advances lastRunAt')
+  assert.equal(state.autoBackup.lastError, '')
+})
+
+test('B3: after retention prunes, the recorded head is the rewritten commit that still exists', async () => {
+  const root = await makeTemp('prune-head')
+  const bare = path.join(root, 'remote.git')
+  await ensureDir(bare)
+  git(bare, ['init', '--bare', '-q'])
+  const seed = path.join(root, 'seed')
+  await ensureDir(seed)
+  git(seed, ['init', '-q', '-b', 'main'])
+  const oldDate = {
+    GIT_AUTHOR_DATE: '2020-01-01T00:00:00Z',
+    GIT_COMMITTER_DATE: '2020-01-01T00:00:00Z',
+  }
+  await seedOldSnapshot(seed, 1, oldDate)
+  await seedOldSnapshot(seed, 2, oldDate)
+  git(seed, ['remote', 'add', 'origin', bare])
+  git(seed, ['push', '-q', 'origin', 'main'])
+
+  const home = path.join(root, 'home')
+  const memory = path.join(root, 'memory')
+  const dataDir = path.join(root, 'data')
+  await write(path.join(home, 'settings.yaml'), 'theme: light\n')
+  await write(path.join(memory, 'memories.json'), '{"v":1}')
+  const { ctx, provided } = fakeContext()
+  apply(ctx, {
+    dshHome: home,
+    profile: 'desktop',
+    dataDir,
+    memoryDir: memory,
+    repoUrl: bare,
+    autoBackup: { enabled: false },
+    remoteRetention: { enabled: true, days: 1, keepLast: 1 },
+  })
+  const service = provided.get('dataSync')
+  const pushed = await service.push({})
+  assert.ok(pushed.warnings.some((row) => row.includes('remote retention: removed')), 'the planted snapshots were pruned')
+
+  const state = JSON.parse(await fsp.readFile(path.join(dataDir, 'state.json'), 'utf8'))
+  const remoteHead = git(bare, ['rev-parse', 'main'])
+  assert.equal(pushed.commit, remoteHead, 'the push result names the commit the rewritten branch has')
+  assert.equal(state.lastPush.commit, remoteHead, 'lastPush is corrected after the prune')
+  assert.equal(state.remote.headCommit, remoteHead, 'the cached remote head is corrected after the prune')
+  git(bare, ['cat-file', '-e', `${state.lastPush.commit}^{commit}`])
 })

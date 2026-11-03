@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-data-sync",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "private": true,
   "type": "module",
   "description": "Move a DeepSeek Harness installation between machines: snapshot the profile configuration, the long-term memory store and the skills into a private git repository, restore them with absolute-path remapping, and keep a local backup rotation plus a scheduled automatic backup.",
@@ -33,6 +33,7 @@
     "index.js",
     "client.js",
     "lib",
+    "docs",
     "cordis.patch.yml",
     "locale/*.json",
     "icon.svg",
@@ -42,6 +43,9 @@
     "install.ps1",
     "install.sh"
   ],
+  "scripts": {
+    "test": "node --test test/core.test.mjs test/host.test.mjs test/git.test.mjs test/snapshot.test.mjs test/client.test.mjs test/install.test.mjs"
+  },
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"

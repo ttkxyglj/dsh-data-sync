@@ -19,4 +19,6 @@ jobs:
         with:
           node-version: 24
       - name: Run the suite (no network: local bare repositories only)
-        run: node --test test/core.test.mjs test/host.test.mjs
+        # install.test.mjs skips its PowerShell case here (Windows-only) and its
+        # bash case runs; everything else is platform independent.
+        run: node --test test/core.test.mjs test/host.test.mjs test/git.test.mjs test/snapshot.test.mjs test/client.test.mjs test/install.test.mjs

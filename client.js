@@ -22,7 +22,7 @@ window.__ModuleLoader__.load({
     const en = {
       nav: 'Data Sync',
       title: 'Data Sync',
-      subtitle: '{device} · profile {profile}',
+      subtitle: '{device} · {repo} · {push}',
       subtitleUnconfigured: 'No repository yet — connect one to start',
       refresh: 'Refresh',
       loading: 'Loading…',
@@ -145,12 +145,22 @@ window.__ModuleLoader__.load({
       retentionKeepLast: 'Newest versions never pruned',
       retentionHint: 'After a successful push, snapshots older than this window are removed from the remote branch. The newest {keepLast} versions are always kept, even when they are older than the window. Other machines pick up the shorter history on their next pull.',
       retentionLast: 'Last prune: {when} — removed {count} snapshot(s), window {days} day(s)',
+      /* header / plan list / truncated lists / load failures / URL checks */
+      lastPush: 'last push {when}',
+      lastPushNever: 'no push yet',
+      filesMore: 'Showing {shown} of {total}',
+      planMore: '{count} more item(s)',
+      skippedOne: '{path} — not written: {reason}',
+      backupSummary: '{count} backup(s) · {size}',
+      backupsError: 'Could not read the local backups: {message}',
+      invalidUrl: 'Enter a valid http(s) repository URL',
+      urlCredentials: 'Remove the user name and password from the URL and put the token in the token field',
     }
 
     const zh = {
       nav: '数据同步',
       title: '数据同步',
-      subtitle: '{device} · 配置档 {profile}',
+      subtitle: '{device} · {repo} · {push}',
       subtitleUnconfigured: '还没有连接仓库——先连一个私有仓库',
       refresh: '刷新',
       loading: '加载中…',
@@ -273,6 +283,16 @@ window.__ModuleLoader__.load({
       retentionKeepLast: '始终保留最新几版',
       retentionHint: '推送成功后，早于这个天数的快照会从远端分支里删除；最新的 {keepLast} 版始终保留，即使它们本身已经超过天数。其它机器下次拉取时会拿到变短的历史。',
       retentionLast: '上次清理：{when}，删除 {count} 版，保留窗口 {days} 天',
+      /* 页头 / 计划列表 / 截断提示 / 加载失败 / 地址校验 */
+      lastPush: '上次推送 {when}',
+      lastPushNever: '尚无推送',
+      filesMore: '显示 {shown} / 共 {total}',
+      planMore: '另有 {count} 项',
+      skippedOne: '{path} —— 未写入：{reason}',
+      backupSummary: '{count} 个备份 · {size}',
+      backupsError: '无法读取本机备份：{message}',
+      invalidUrl: '请填写合法的 http(s) 仓库地址',
+      urlCredentials: '请去掉地址里的用户名和密码，改用令牌字段',
     }
 
     /** Active locale code, read from the Client locale service when available. */
@@ -310,11 +330,81 @@ window.__ModuleLoader__.load({
       return typeof error === 'string' ? error : error.message || String(error)
     }
 
+    /** Human size with a GiB tier; non-finite and negative inputs clamp to zero. */
     function formatBytes(bytes) {
-      const value = Number(bytes) || 0
-      if (value < 1024) return `${value} B`
+      const raw = Number(bytes)
+      const value = Number.isFinite(raw) && raw > 0 ? raw : 0
+      if (value < 1024) return `${Math.round(value)} B`
       if (value < 1024 * 1024) return `${(value / 1024).toFixed(1)} KiB`
-      return `${(value / 1024 / 1024).toFixed(1)} MiB`
+      if (value < 1024 * 1024 * 1024) return `${(value / 1024 / 1024).toFixed(1)} MiB`
+      return `${(value / 1024 / 1024 / 1024).toFixed(1)} GiB`
+    }
+
+    /** `host/owner/repo` label for the header; never prints embedded credentials. */
+    function repoLabel(repoUrl) {
+      const text = String(repoUrl || '').trim()
+      if (text === '') return ''
+      try {
+        const url = new URL(text)
+        const pathname = url.pathname.replace(/\.git$/i, '').replace(/^\/+|\/+$/g, '')
+        return pathname === '' ? url.hostname : `${url.hostname}/${pathname}`
+      } catch {
+        return text.replace(/^[a-z+]+:\/\/[^/]*@/i, '')
+      }
+    }
+
+    /**
+     * Client-side URL gate: a malformed or credential-bearing URL is refused before
+     * any RPC, so nothing is written to the config and no secret reaches a log line.
+     * Returns '' when the value is acceptable, otherwise 'empty' | 'invalid' | 'credentials'.
+     * `git@host:owner/repo.git` is accepted because the Host parses that form too.
+     */
+    function repoUrlProblem(repoUrl) {
+      const text = String(repoUrl == null ? '' : repoUrl).trim()
+      if (text === '') return 'empty'
+      if (/^[a-z+]+:\/\/[^/]*@/i.test(text)) return 'credentials'
+      let url = null
+      try {
+        url = new URL(text)
+      } catch {
+        url = null
+      }
+      if (url) {
+        if (url.protocol !== 'http:' && url.protocol !== 'https:') return 'invalid'
+        if (url.username !== '' || url.password !== '') return 'credentials'
+        return ''
+      }
+      if (/^git@[^:]+:[^/]+\/.+$/i.test(text)) return ''
+      return 'invalid'
+    }
+
+    /**
+     * The payload a Save sends. Empty numeric fields stay empty in the form (so
+     * clearing the box does not snap to a default) and are dropped here, which
+     * leaves the stored value in place instead of writing a bogus number.
+     */
+    function buildSavePayload(form) {
+      const payload = { ...form }
+      delete payload.newWorkspace
+      delete payload.newMappingFrom
+      delete payload.newMappingTo
+      if (payload.keepSnapshots === '' || payload.keepSnapshots === null || payload.keepSnapshots === undefined || !Number.isFinite(Number(payload.keepSnapshots))) delete payload.keepSnapshots
+      else payload.keepSnapshots = Number(payload.keepSnapshots)
+      if (payload.autoBackup && typeof payload.autoBackup === 'object') {
+        payload.autoBackup = {
+          enabled: payload.autoBackup.enabled === true,
+          intervalHours: Number(payload.autoBackup.intervalHours) || 24,
+        }
+      }
+      if (payload.remoteRetention && typeof payload.remoteRetention === 'object') {
+        const retention = { ...payload.remoteRetention }
+        for (const key of ['days', 'keepLast']) {
+          if (retention[key] === '' || retention[key] === null || retention[key] === undefined || !Number.isFinite(Number(retention[key]))) delete retention[key]
+          else retention[key] = Number(retention[key])
+        }
+        payload.remoteRetention = retention
+      }
+      return payload
     }
 
     /* ---------------------------------------------------------- visuals */
@@ -450,12 +540,16 @@ window.__ModuleLoader__.load({
       const [notice, setNotice] = React.useState('')
 
       const [warnings, setWarnings] = React.useState([])
+      // Warnings that arrived with a status read. They live in their own slot so the
+      // refresh that every action triggers at the end cannot wipe the warnings (and the
+      // skipped-file list) of that very action before the user sees them.
+      const [statusWarnings, setStatusWarnings] = React.useState([])
       const [formState, setFormState] = React.useState({
         repoUrl: '', branch: 'main', token: '', tokenClear: false,
         sources: { config: true, memory: true, skills: true },
         memoryDir: '', workspaceRoots: [], pathMappings: [], keepSnapshots: 10,
         autoBackup: { enabled: false, intervalHours: 24 },
-        remoteRetention: { enabled: true, days: 3 },
+        remoteRetention: { enabled: true, days: 3, keepLast: 3 },
       })
       const dirtyRef = React.useRef(false)
       const form = formState
@@ -475,20 +569,55 @@ window.__ModuleLoader__.load({
       const [confirmRollback, setConfirmRollback] = React.useState('')
       const [confirmCommit, setConfirmCommit] = React.useState('')
       const [showLog, setShowLog] = React.useState(false)
+      const [showPlanActions, setShowPlanActions] = React.useState(false)
+      const [backupsLoadError, setBackupsLoadError] = React.useState('')
+      const [historyLoadError, setHistoryLoadError] = React.useState('')
 
       const seq = React.useRef(0)
       const busyRef = React.useRef('')
       const statusRef = React.useRef(null)
 
-      const load = React.useCallback(async () => {
+      // The backup and history lists are fetched separately from `status`. A failure
+      // here must surface as an error line, never as the empty-state text (A15).
+      const refreshLists = React.useCallback(() => {
+        const current = seq.current
+        api.backups()
+          .then((data) => {
+            if (current !== seq.current) return
+            setBackups(data)
+            setBackupsLoadError('')
+          })
+          .catch((caught) => {
+            if (current !== seq.current) return
+            setBackups(null)
+            setBackupsLoadError(errorMessage(caught))
+          })
+        api.history({ limit: 10 })
+          .then((data) => {
+            if (current !== seq.current) return
+            setHistory(data)
+            setHistoryLoadError('')
+          })
+          .catch((caught) => {
+            if (current !== seq.current) return
+            setHistory(null)
+            setHistoryLoadError(errorMessage(caught))
+          })
+      }, [api])
+
+      // `options.refreshRemote` is passed only by the manual Refresh button, which
+      // makes the Host re-run ahead/behind against the remote. The 60-second
+      // background tick passes nothing, so it never pays for a network round-trip.
+      const load = React.useCallback(async (options) => {
+        const refreshRemote = Boolean(options && options.refreshRemote)
         const current = ++seq.current
         setRefreshing(true)
         try {
-          const data = await api.status({})
+          const data = await api.status(refreshRemote ? { refreshRemote: true } : {})
           if (current !== seq.current) return
           setStatus(data)
           statusRef.current = data
-          setWarnings(Array.isArray(data.warnings) ? data.warnings : [])
+          setStatusWarnings(Array.isArray(data.warnings) ? data.warnings : [])
           // A dirty form is the user's work in progress: a background refresh must
           // not reset it, and tokenClear/token always survive a refresh.
           if (!dirtyRef.current) {
@@ -504,16 +633,20 @@ window.__ModuleLoader__.load({
               keepSnapshots: data.keepSnapshots || 10,
               autoBackup: data.autoBackup || { enabled: false, intervalHours: 24 },
               remoteRetention: data.remoteRetention
-                ? { enabled: data.remoteRetention.enabled !== false, days: data.remoteRetention.days || 3 }
-                : { enabled: true, days: 3 },
+                ? {
+                    enabled: data.remoteRetention.enabled !== false,
+                    days: data.remoteRetention.days || 3,
+                    keepLast: data.remoteRetention.keepLast || 3,
+                  }
+                : { enabled: true, days: 3, keepLast: 3 },
             })
           }
           setLoadError('')
+          // A refresh that succeeds must clear the failure banner a previous
+          // refresh raised; otherwise one transient error sticks forever (A5).
+          setError('')
           setStage('ready')
-          if (data.configured) {
-            api.backups().then((rows) => current === seq.current && setBackups(rows)).catch(() => {})
-            api.history({ limit: 10 }).then((rows) => current === seq.current && setHistory(rows)).catch(() => {})
-          }
+          if (data.configured) refreshLists()
         } catch (caught) {
           if (current !== seq.current) return
           // A refresh that fails after the page is up must say so; the failure page
@@ -527,7 +660,7 @@ window.__ModuleLoader__.load({
         } finally {
           if (current === seq.current) setRefreshing(false)
         }
-      }, [api, t])
+      }, [api, t, refreshLists])
 
       React.useEffect(() => {
         void load()
@@ -564,21 +697,40 @@ window.__ModuleLoader__.load({
         [],
       )
 
-      const save = () => run('save', () => api.saveConfig(form), (data) => {
+      const save = () => run('save', () => api.saveConfig(buildSavePayload(form)), (data) => {
         setStatus(data)
+        statusRef.current = data
         setPreview(null)
         setPlan(null)
+        // The Host answers a save with a full Status: its warnings are the only place
+        // it says "no token stored" or "repository visibility unverified" (A7).
+        setStatusWarnings(Array.isArray(data.warnings) ? data.warnings : [])
         setNotice(t('saved'))
         dirtyRef.current = false
+        if (data.configured) refreshLists()
       })
 
       const connect = async () => {
-        const saved = await run('connect', () => api.saveConfig({ repoUrl: form.repoUrl, branch: form.branch, token: form.token, tokenClear: form.tokenClear }))
-        if (!saved) return
-        await run('connect', () => api.init({ repoUrl: saved.repoUrl, branch: saved.branch }), (result) => {
+        // Refuse a malformed or credential-bearing URL before anything is written (A16).
+        const problem = repoUrlProblem(form.repoUrl)
+        if (problem !== '') {
+          setNotice('')
+          setError(problem === 'credentials' ? t('urlCredentials') : t('invalidUrl'))
+          return
+        }
+        // The token cannot travel through `init`, so it is the only field that needs a
+        // save of its own; URL and branch are persisted by `init` itself. One click
+        // must not write the config twice (A3-connect).
+        if (form.token.trim() !== '' || form.tokenClear === true) {
+          const saved = await run('connect', () => api.saveConfig({ token: form.token, tokenClear: form.tokenClear }))
+          if (saved === null) return
+          setStatusWarnings(Array.isArray(saved.warnings) ? saved.warnings : [])
+        }
+        await run('connect', () => api.init({ repoUrl: form.repoUrl.trim(), branch: form.branch.trim() }), (result) => {
           setNotice(`${result.repoUrl} (${result.branch})`)
           setWarnings(Array.isArray(result.warnings) ? result.warnings : [])
-          dirtyRef.current = false
+          // Deliberately no dirtyRef reset: connecting persists the URL and branch but
+          // not the other fields, so unsaved edits must survive the reload (A12).
           void load()
         })
       }
@@ -590,7 +742,9 @@ window.__ModuleLoader__.load({
       const doPush = () => run('push', () => api.push({}), (data) => {
         setNotice(data.upToDate ? t('pushUpToDate') : t('pushDone', { count: data.count, size: formatBytes(data.bytes) }))
         setWarnings(Array.isArray(data.warnings) ? data.warnings : [])
-        dirtyRef.current = false
+        // A push changes the remote: a preview/verify taken before it is stale (A11).
+        setPreview(null)
+        setVerify(null)
         void load()
       })
       const doCheck = () => run('plan', () => api.pullPlan({}), (data) => {
@@ -613,8 +767,20 @@ window.__ModuleLoader__.load({
           const detail = result && Array.isArray(result.warnings) && result.warnings.length > 0 ? ` — ${result.warnings[0]}` : ''
           setNotice(`${t('notPulled')}${detail}`)
         }
-        setWarnings(result && Array.isArray(result.warnings) ? result.warnings : [])
+        // `PullResult.skipped` is the real "these files were not written" list (A17).
+        const rows = result && Array.isArray(result.warnings) ? result.warnings.slice() : []
+        if (result && Array.isArray(result.skipped)) {
+          for (const row of result.skipped) {
+            rows.push(t('skippedOne', {
+              path: row && row.path ? String(row.path) : '—',
+              reason: row && row.reason ? String(row.reason) : '—',
+            }))
+          }
+        }
+        setWarnings(rows)
         setPlan(null)
+        // The machine just changed: a verify taken before the pull is stale (A11).
+        setVerify(null)
         setConfirmApply(false)
         setConfirmCommit('')
         void load()
@@ -636,7 +802,15 @@ window.__ModuleLoader__.load({
         void load()
       })
 
-      const localeTag = () => (activeDict === en ? 'en-US' : 'zh-CN')
+      // Dates follow the live locale rather than `activeDict`, which is only refreshed
+      // as a side effect of the navigation-label thunk. Falls back to the dictionary
+      // choice when the shell does not inject the reader (A14-locale).
+      const localeCode = typeof props.activeLocale === 'function' ? props.activeLocale() : ''
+      const localeTag = () => {
+        const code = typeof localeCode === 'string' ? localeCode : ''
+        if (code !== '') return /^en/i.test(code) ? 'en-US' : 'zh-CN'
+        return activeDict === en ? 'en-US' : 'zh-CN'
+      }
       const formatTime = (value) => {
         if (!value) return '—'
         try {
@@ -654,12 +828,15 @@ window.__ModuleLoader__.load({
           'section',
           { className: 'dsh-sync-section' },
           h('p', { className: 'dsh-sync-error', role: 'alert' }, t('loadFailed', { message: loadError })),
-          h('div', { className: 'dsh-sync-actions' }, h('button', { type: 'button', className: 'dsh-sync-btn', onClick: () => void load() }, t('refresh'))),
+          h('div', { className: 'dsh-sync-actions' }, h('button', { type: 'button', className: 'dsh-sync-btn', onClick: () => void load({ refreshRemote: true }) }, t('refresh'))),
         )
       }
 
       const current = status || {}
-      const disabled = busy !== '' || refreshing
+      // Form controls are blocked only while an action runs. A background refresh must
+      // not disable the form: that would blur the field the user is typing in (A10).
+      const disabled = busy !== ''
+      const refreshDisabled = disabled || refreshing
       const remoteRow = current.remote
       let remoteText = t('remoteIdle')
       if (remoteRow && remoteRow.error) remoteText = t('remoteFailed', { message: remoteRow.error })
@@ -676,12 +853,18 @@ window.__ModuleLoader__.load({
             'p',
             { className: 'dsh-sync-subtitle' },
             current.configured
-              ? t('subtitle', { device: current.deviceName || '', profile: current.profile || '' })
+              ? t('subtitle', {
+                  device: current.deviceName || '—',
+                  repo: repoLabel(current.repoUrl) || '—',
+                  push: current.lastPush
+                    ? t('lastPush', { when: formatTime(current.lastPush.at) })
+                    : t('lastPushNever'),
+                })
               : t('subtitleUnconfigured'),
           ),
         ),
         h('div', { className: 'dsh-sync-actions' },
-          h('button', { type: 'button', className: 'dsh-sync-btn', disabled, onClick: () => void load() }, t('refresh')),
+          h('button', { type: 'button', className: 'dsh-sync-btn', disabled: refreshDisabled, onClick: () => void load({ refreshRemote: true }) }, t('refresh')),
         ),
       )
 
@@ -698,7 +881,7 @@ window.__ModuleLoader__.load({
         null,
         error ? h('p', { className: 'dsh-sync-error', role: 'alert' }, error) : null,
         notice ? h('p', { className: 'dsh-sync-note dsh-sync-success', role: 'status' }, notice) : null,
-        warningList(warnings),
+        warningList([...new Set([...statusWarnings, ...warnings])]),
       )
 
       /* ---------------------------------------------------------- cards */
@@ -842,9 +1025,11 @@ window.__ModuleLoader__.load({
             type: 'number',
             min: 1,
             max: 99,
-            value: form.keepSnapshots,
+            value: form.keepSnapshots === '' ? '' : form.keepSnapshots,
             disabled,
-            onChange: (event) => setForm({ ...form, keepSnapshots: Number(event.target.value) || 10 }),
+            // Keep an emptied box empty while typing; `buildSavePayload` drops the blank
+            // value so the stored setting survives instead of snapping to 10 (A9).
+            onChange: (event) => setForm({ ...form, keepSnapshots: event.target.value === '' ? '' : Number(event.target.value) }),
           }),
         ),
       )
@@ -905,6 +1090,10 @@ window.__ModuleLoader__.load({
         ),
       )
 
+      const previewFileRows = preview && Array.isArray(preview.files) ? preview.files : []
+      // The Host caps `files` at 300 and flags `truncated`; render every row it sent and
+      // say how many were withheld instead of silently stopping at 60 (A4).
+      const previewShown = Math.min(300, previewFileRows.length)
       const previewBlock = preview
         ? h('div', { className: 'dsh-sync-field' },
             h('p', { className: 'dsh-sync-note' }, t('previewResult', { count: preview.count, size: formatBytes(preview.bytes) })),
@@ -922,18 +1111,23 @@ window.__ModuleLoader__.load({
                   h('li', { className: 'dsh-sync-item', key: index }, h('span', { className: 'dsh-sync-item-text' }, h('span', { className: 'dsh-sync-item-meta' }, row))),
                 ))
               : null,
-            preview.files && preview.files.length > 0
+            previewFileRows.length > 0
               ? h('div', { className: 'dsh-sync-field' },
                   h('button', { type: 'button', className: 'dsh-sync-btn', onClick: () => setShowFiles(!showFiles) }, showFiles ? t('hideFiles') : t('showFiles')),
                   showFiles
-                    ? h('ul', { className: 'dsh-sync-list' }, preview.files.slice(0, 60).map((row, index) =>
-                        h('li', { className: 'dsh-sync-item', key: `${row.path}-${index}` },
-                          h('span', { className: 'dsh-sync-item-text' },
-                            h('span', { className: 'dsh-sync-item-title' }, row.path),
-                            h('span', { className: 'dsh-sync-item-meta' }, `${t(`source_${row.source}`)} · ${formatBytes(row.size)}`),
+                    ? h(React.Fragment, null,
+                        h('ul', { className: 'dsh-sync-list' }, previewFileRows.slice(0, 300).map((row, index) =>
+                          h('li', { className: 'dsh-sync-item', key: `${row.path}-${index}` },
+                            h('span', { className: 'dsh-sync-item-text' },
+                              h('span', { className: 'dsh-sync-item-title' }, row.path),
+                              h('span', { className: 'dsh-sync-item-meta' }, `${t(`source_${row.source}`)} · ${formatBytes(row.size)}`),
+                            ),
                           ),
-                        ),
-                      ))
+                        )),
+                        preview.truncated === true || preview.count > previewShown
+                          ? h('p', { className: 'dsh-sync-hint' }, t('filesMore', { shown: previewShown, total: Math.max(preview.count || 0, previewShown) }))
+                          : null,
+                      )
                     : null,
                 )
               : null,
@@ -953,6 +1147,12 @@ window.__ModuleLoader__.load({
             return acc
           }, { added: 0, updated: 0, replaced: 0 })
         : null
+      // The actions a pull would really perform. `same` rows add no information, so the
+      // list only shows add/update — the files a user must know before confirming (A2).
+      const planActionRows = plan && Array.isArray(plan.actions)
+        ? plan.actions.filter((row) => row && row.action !== 'same')
+        : []
+      const planShown = Math.min(100, planActionRows.length)
       const verifyBlock = verify
         ? h('div', { className: 'dsh-sync-field' },
             h('p', { className: verify.ok ? 'dsh-sync-note' : 'dsh-sync-error' }, verify.ok
@@ -977,6 +1177,7 @@ window.__ModuleLoader__.load({
 
       const planBlock = plan
         ? h('div', { className: 'dsh-sync-field' },
+            h('span', { className: 'dsh-sync-label' }, t('planTitle')),
             h('p', { className: 'dsh-sync-note' }, plan.remoteSnapshotId
               ? `${t('remoteSnapshot', { id: plan.remoteSnapshotId })}${plan.remoteCreatedAt ? ` · ${formatTime(plan.remoteCreatedAt)}` : ''}`
               : t('planEmpty')),
@@ -990,7 +1191,34 @@ window.__ModuleLoader__.load({
                   replaced: formatBytes(planDelta.replaced),
                 }))
               : null,
-            plan.skipped && plan.skipped.length > 0 ? h('p', { className: 'dsh-sync-hint' }, t('skipped', { count: plan.skipped.length })) : null,
+            planActionRows.length > 0
+              ? h('div', { className: 'dsh-sync-field' },
+                  h('button', {
+                    type: 'button',
+                    className: 'dsh-sync-btn',
+                    disabled,
+                    onClick: () => setShowPlanActions(!showPlanActions),
+                  }, showPlanActions ? t('hideFiles') : t('showFiles')),
+                  showPlanActions
+                    ? h(React.Fragment, null,
+                        h('ul', { className: 'dsh-sync-list' }, planActionRows.slice(0, 100).map((row, index) =>
+                          h('li', { className: 'dsh-sync-item', key: `${row.path}-${index}` },
+                            h('span', { className: 'dsh-sync-item-text' },
+                              h('span', { className: 'dsh-sync-item-title' }, row.path),
+                              h('span', { className: 'dsh-sync-item-meta' }, row.action === 'update'
+                                ? `${formatBytes(row.size)} ← ${formatBytes(row.localSize || 0)}${row.target ? ` · ${row.target}` : ''}`
+                                : formatBytes(row.size)),
+                            ),
+                            h('span', { className: 'dsh-sync-badge', 'data-kind': row.action }, t(`action_${row.action}`)),
+                          ),
+                        )),
+                        planActionRows.length > planShown
+                          ? h('p', { className: 'dsh-sync-hint' }, t('planMore', { count: planActionRows.length - planShown }))
+                          : null,
+                      )
+                    : null,
+                )
+              : null,
             plan.mappings && plan.mappings.length > 0
               ? h('div', { className: 'dsh-sync-field' },
                   h('span', { className: 'dsh-sync-label' }, t('mappings')),
@@ -1047,7 +1275,15 @@ window.__ModuleLoader__.load({
       const backupsCard = h(
         'section',
         { className: 'dsh-sync-card' },
-        h('h3', { className: 'dsh-sync-card-title' }, t('backupsTitle')),
+        h('div', { className: 'dsh-sync-card-head' },
+          h('h3', { className: 'dsh-sync-card-title' }, t('backupsTitle')),
+          current.backupCount || current.backupBytes
+            ? h('span', { className: 'dsh-sync-hint' }, t('backupSummary', { count: current.backupCount || 0, size: formatBytes(current.backupBytes) }))
+            : null,
+        ),
+        backupsLoadError
+          ? h('p', { className: 'dsh-sync-hint' }, t('backupsError', { message: backupsLoadError }))
+          : null,
         backupRows.length === 0
           ? h('p', { className: 'dsh-sync-hint' }, t('backupsEmpty'))
           : h('ul', { className: 'dsh-sync-list' }, backupRows.map((row) =>
@@ -1077,7 +1313,9 @@ window.__ModuleLoader__.load({
         'section',
         { className: 'dsh-sync-card' },
         h('h3', { className: 'dsh-sync-card-title' }, t('historyTitle')),
-        history && history.error ? h('p', { className: 'dsh-sync-hint' }, t('historyError', { message: history.error })) : null,
+        (historyLoadError || (history && history.error ? history.error : ''))
+          ? h('p', { className: 'dsh-sync-hint' }, t('historyError', { message: historyLoadError || history.error }))
+          : null,
         historyRows.length === 0
           ? h('p', { className: 'dsh-sync-hint' }, t('historyEmpty'))
           : h('ul', { className: 'dsh-sync-list' }, historyRows.map((row) =>
@@ -1100,6 +1338,13 @@ window.__ModuleLoader__.load({
             )),
       )
 
+      const intervalHours = form.autoBackup && Number(form.autoBackup.intervalHours) > 0 ? Number(form.autoBackup.intervalHours) : 24
+      // The Host accepts 1..720 h while the page offers a short menu. A value configured
+      // elsewhere (e.g. `data_sync_configure` with 48 h) gets its own real option instead
+      // of the menu silently rendering its first entry (A8).
+      const intervalChoices = [1, 6, 12, 24, 168].includes(intervalHours)
+        ? [1, 6, 12, 24, 168]
+        : [1, 6, 12, 24, 168, intervalHours].sort((left, right) => left - right)
       const scheduleCard = h(
         'section',
         { className: 'dsh-sync-card' },
@@ -1118,10 +1363,10 @@ window.__ModuleLoader__.load({
           h('span', { className: 'dsh-sync-label' }, t('interval')),
           h('select', {
             className: 'dsh-sync-select',
-            value: form.autoBackup && form.autoBackup.intervalHours ? form.autoBackup.intervalHours : 24,
+            value: intervalHours,
             disabled,
             onChange: (event) => setForm({ ...form, autoBackup: { ...form.autoBackup, intervalHours: Number(event.target.value) } }),
-          }, [1, 6, 12, 24, 168].map((hours) => h('option', { key: hours, value: hours }, t('hours', { count: hours })))),
+          }, intervalChoices.map((hours) => h('option', { key: hours, value: hours }, t('hours', { count: hours })))),
         ),
         current.autoBackup && current.autoBackup.nextAt
           ? h('p', { className: 'dsh-sync-hint' }, t('nextRun', { when: formatTime(current.autoBackup.nextAt) }))
@@ -1145,9 +1390,9 @@ window.__ModuleLoader__.load({
             type: 'number',
             min: 1,
             max: 365,
-            value: form.remoteRetention && form.remoteRetention.days ? form.remoteRetention.days : 3,
+            value: form.remoteRetention && form.remoteRetention.days !== undefined && form.remoteRetention.days !== null ? form.remoteRetention.days : 3,
             disabled,
-            onChange: (event) => setForm({ ...form, remoteRetention: { ...(form.remoteRetention || {}), days: Number(event.target.value) || 3 } }),
+            onChange: (event) => setForm({ ...form, remoteRetention: { ...(form.remoteRetention || {}), days: event.target.value === '' ? '' : Number(event.target.value) } }),
           }),
         ),
         h('label', { className: 'dsh-sync-field' },
@@ -1157,9 +1402,9 @@ window.__ModuleLoader__.load({
             type: 'number',
             min: 1,
             max: 50,
-            value: form.remoteRetention && form.remoteRetention.keepLast ? form.remoteRetention.keepLast : 3,
+            value: form.remoteRetention && form.remoteRetention.keepLast !== undefined && form.remoteRetention.keepLast !== null ? form.remoteRetention.keepLast : 3,
             disabled,
-            onChange: (event) => setForm({ ...form, remoteRetention: { ...(form.remoteRetention || {}), keepLast: Number(event.target.value) || 3 } }),
+            onChange: (event) => setForm({ ...form, remoteRetention: { ...(form.remoteRetention || {}), keepLast: event.target.value === '' ? '' : Number(event.target.value) } }),
           }),
         ),
         h('p', { className: 'dsh-sync-hint' }, t('retentionHint', { keepLast: (form.remoteRetention && form.remoteRetention.keepLast) || 3 })),
@@ -1209,47 +1454,65 @@ window.__ModuleLoader__.load({
       apply(ctx) {
         ctx.effect(() => ctx.locale.register(LOCALE_NS, { en, zh }), 'data-sync: dictionaries')
 
+        const remoteKey = `remote.${NS}`
         const mounted = ctx.remote.$mount(remote)
-        // An async effect body would leave a rejected mount unattended; swallow it
-        // here and let `acquireNamespace()` report the real failure when used.
-        ctx.effect(() => {
-          mounted.catch(() => {})
-          return () => {}
-        })
+        // `$mount` resolves to an async disposer, and the contribution hangs off the
+        // Remote service's own context: plugin unload has to unmount it explicitly or a
+        // hot reload hits "already mounted" until the whole page is reloaded.
+        ctx.effect(() => () => {
+          mounted
+            .then((dispose) => (typeof dispose === 'function' ? dispose() : undefined))
+            .catch(() => {})
+        }, 'data-sync: unmount remote')
+        // Never swallow a failed mount: record it once for diagnosis and let
+        // `acquireNamespace()` hand the very same error to the page.
+        const mountFailure = mounted.then(
+          () => null,
+          (error) => {
+            try {
+              console.error(`[dsh-data-sync] mounting the Host remote failed: ${errorMessage(error)}`)
+            } catch {
+              // a missing console must not break plugin load
+            }
+            return error instanceof Error ? error : new Error(errorMessage(error))
+          },
+        )
 
+        // The Host registers the namespace under ONE flat service key (`remote.dataSync`);
+        // cordis does not split on the dot, so a nested `ready.remote.<NS>` lookup is
+        // always undefined. Read the flat key instead, with `ctx.get` as the fast path.
         let remoteNamespace
-        let resolveNamespace
-        const namespaceReady = new Promise((resolve) => {
-          resolveNamespace = resolve
-        })
-        ctx.inject([`remote.${NS}`], (ready) => {
-          remoteNamespace = ready.remote[NS]
-          resolveNamespace(remoteNamespace)
+        function safeGet(scope) {
+          if (!scope || typeof scope.get !== 'function') return undefined
+          try {
+            return scope.get(remoteKey)
+          } catch {
+            return undefined
+          }
+        }
+        function readNamespace(scope) {
+          const viaGet = safeGet(scope)
+          if (viaGet) return viaGet
+          if (scope && typeof scope === 'object') {
+            const flat = scope[remoteKey]
+            if (flat) return flat
+            if (scope.remote && typeof scope.remote === 'object') return scope.remote[NS]
+          }
+          return undefined
+        }
+        ctx.inject([remoteKey], (ready) => {
+          remoteNamespace = readNamespace(ready) || safeGet(ctx)
           return () => {
             remoteNamespace = undefined
           }
         })
 
         async function acquireNamespace() {
-          await mounted
+          const failure = await mountFailure
+          if (failure) throw failure
           let namespace = remoteNamespace
-          if (!namespace && typeof ctx.get === 'function') {
-            try {
-              namespace = ctx.get(`remote.${NS}`)
-            } catch {
-              namespace = undefined
-            }
-          }
-          if (!namespace) {
-            await Promise.race([
-              namespaceReady,
-              new Promise((_resolve, reject) => {
-                setTimeout(() => reject(new Error(`Host remote "remote.${NS}" did not mount within 8s`)), 8000)
-              }),
-            ])
-            namespace = remoteNamespace
-          }
-          if (!namespace) throw new Error(`Host remote "remote.${NS}" is not mounted`)
+          if (!namespace) namespace = safeGet(ctx)
+          if (!namespace) throw new Error(`Host remote "${remoteKey}" is not mounted`)
           return namespace
         }
 
@@ -1309,7 +1572,7 @@ window.__ModuleLoader__.load({
               order: 26,
               label: navLabel,
               locale: LOCALE_NS,
-              inject: () => ({ api }),
+              inject: () => ({ api, activeLocale: () => activeLocaleCode(ctx) }),
             },
             Section,
           ),
