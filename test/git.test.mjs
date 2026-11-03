@@ -36,6 +36,11 @@ import { ensureDir } from '../lib/util.js'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const TMP_ROOT = path.join(HERE, '..', '.tmp-test')
+// Every fixture must be its own repository. Without a ceiling, a stray `git`
+// command run in a `.tmp-test` fixture discovers the plugin repository that
+// encloses it and operates on the real checkout instead (a probe once rewrote
+// this repository's .git/config while the suite ran inside it).
+process.env.GIT_CEILING_DIRECTORIES = TMP_ROOT
 
 const CRLF = Buffer.from('\r\n')
 
